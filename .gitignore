@@ -1,0 +1,6 @@
+# Ignore dotenv files
+.env
+.env.*
+
+# Keep the example
+!.env.example

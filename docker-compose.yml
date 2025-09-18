@@ -1,0 +1,95 @@
+---
+services:
+  redirect-ts:
+    image: tailscale/tailscale:latest
+    container_name: ${STACK_NAME}-ts
+    hostname: ${TS_HOSTNAME}
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - "TS_EXTRA_ARGS=--advertise-tags=tag:container --reset"
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=false
+    volumes:
+      - redirect-ts-state:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - net_admin
+    restart: unless-stopped
+    # Expose both the Admin UI and the API to the local network
+    # (tailnet access works without these, since the app/UI share the ts namespace)
+    ports:
+      - "${PUBLIC_UI_PORT:-8084}:8080"   # shlink-web-client (internal 8080) 
+      - "${PUBLIC_API_PORT:-5084}:5080"  # Shlink API (we set PORT=5080 below)
+
+  redirect-db:
+    image: postgres:16-alpine
+    container_name: ${STACK_NAME}-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=${DB_NAME}
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - TZ=${TIMEZONE:-UTC}
+    volumes:
+      - redirect-db-data:/var/lib/postgresql/data
+
+  redirect-app:
+    image: shlinkio/shlink:stable
+    container_name: ${STACK_NAME}-app
+    # Share network namespace with Tailscale for tailnet fallback
+    network_mode: service:redirect-ts
+    depends_on:
+      - redirect-ts
+      - redirect-db
+    environment:
+      # Core settings
+      - DEFAULT_DOMAIN=${SHORT_DOMAIN}          # e.g., links.example.com
+      - IS_HTTPS_ENABLED=false                  # TLS handled by your reverse-proxy stack
+      - TIMEZONE=${TIMEZONE:-UTC}               # PHP timezone in Shlink image
+
+      # App port (avoid conflict with web client’s 8080)
+      - PORT=5080                               # Shlink docker image honors PORT (default 8080)
+
+      # Database (production uses external DB; SQLite not supported for prod)
+      - DB_DRIVER=postgres
+      - DB_HOST=${STACK_NAME}-db
+      - DB_PORT=5432
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+
+      # Initial admin API key (created once on first boot)
+      - INITIAL_API_KEY=${INITIAL_API_KEY}
+
+      # Optional: helpful defaults for your use-case
+      #- MULTI_SEGMENT_SLUGS_ENABLED=true
+      #- SHORT_URL_TRAILING_SLASH=false
+      #- REDIRECT_EXTRA_PATH_MODE=default
+
+    restart: unless-stopped
+
+  redirect-ui:
+    image: shlinkio/shlink-web-client:latest
+    container_name: ${STACK_NAME}-ui
+    # Share network namespace with Tailscale for tailnet fallback
+    network_mode: service:redirect-ts
+    depends_on:
+      - redirect-app
+    environment:
+  # Preconfigure the UI to talk to your Shlink API (works even before DNS),
+  # later flip this to https://links.example.com once your proxy is in place.
+      - SHLINK_SERVER_URL=${SHLINK_PUBLIC_API_URL}
+      - SHLINK_SERVER_API_KEY=${INITIAL_API_KEY}
+      - SHLINK_SERVER_NAME=${SHLINK_SERVER_NAME:-Shlink}
+      # If you’ll protect the UI behind auth and need cookies/headers forwarded: set true (Shlink ≥4.5)
+      #- SHLINK_SERVER_FORWARD_CREDENTIALS=true
+    restart: unless-stopped
+
+volumes:
+  redirect-ts-state:
+    name: ${STACK_NAME}-state
+    driver: local
+  redirect-db-data:
+    name: ${STACK_NAME}-db
+    driver: local
